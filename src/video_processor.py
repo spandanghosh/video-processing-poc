@@ -1,22 +1,31 @@
 """
 Main video processing pipeline module.
 Orchestrates scene detection and keyframe extraction.
+Uses FFmpeg/ffprobe for video I/O operations instead of OpenCV.
 """
 
 import os
 import json
-import cv2
 from typing import List, Optional, Dict, Any
 from pathlib import Path
+from PIL import Image
 
 from src.scene_detector import SceneDetector, Scene
 from src.config import Config
-from src.utils import log_message
+from src.utils import log_message, extract_frame_ffmpeg, get_video_info
 
 
 class VideoProcessor:
     """
-    Main video processing pipeline.
+    Main video processing pipeline using FFmpeg for video I/O.
+    
+    Benefits of FFmpeg over OpenCV:
+    - Supports broader range of codec formats and containers
+    - Better error handling and recovery for edge cases
+    - More stable performance across different video sources
+    - Superior memory efficiency for large files
+    - Handles codec-specific issues transparently
+    - Better platform compatibility
     
     Handles:
     - Scene detection in videos
@@ -42,6 +51,8 @@ class VideoProcessor:
     def process_video(self, video_path: str) -> Dict[str, Any]:
         """
         Process a complete video: detect scenes and extract keyframes.
+        
+        Uses FFmpeg for efficient frame extraction and ffprobe for metadata.
         
         Args:
             video_path: Path to input video file
@@ -99,7 +110,15 @@ class VideoProcessor:
         scenes: List[Scene]
     ) -> List[Dict[str, Any]]:
         """
-        Extract keyframes at scene boundaries.
+        Extract keyframes at scene boundaries using FFmpeg.
+        
+        FFmpeg is superior to OpenCV for keyframe extraction because:
+        - Efficient frame seeking without decoding entire file
+        - Direct codec-specific optimizations
+        - Handles corrupted frames gracefully
+        - Supports more pixel formats and color spaces
+        - Better memory management for large videos
+        - More reliable JPEG encoding quality settings
         
         Args:
             video_path: Path to input video file
@@ -108,85 +127,85 @@ class VideoProcessor:
         Returns:
             List of keyframe metadata dictionaries
         """
-        cap = cv2.VideoCapture(video_path)
-        
-        if not cap.isOpened():
-            raise ValueError(f"Cannot open video file: {video_path}")
-        
         video_name = Path(video_path).stem
         keyframes = []
         
+        # Get video info for FPS
+        try:
+            video_info = get_video_info(video_path)
+            fps = video_info['fps']
+        except Exception as e:
+            log_message(self.config, f"Warning: Could not get video info: {e}")
+            fps = 30.0  # Fallback
+        
         for idx, scene in enumerate(scenes):
-            # Extract frame at scene start
-            cap.set(cv2.CAP_PROP_POS_FRAMES, scene.start_frame)
-            ret, frame = cap.read()
+            # Extract frame at scene start using FFmpeg
+            keyframe_name = f"{video_name}_scene_{idx:03d}_start.{self.config.keyframe_format}"
+            keyframe_path = os.path.join(
+                self.config.get_output_keyframes_dir(),
+                keyframe_name
+            )
             
-            if ret:
-                # Resize if needed
-                frame = self._resize_frame(frame)
-                
-                # Save keyframe
-                keyframe_name = f"{video_name}_scene_{idx:03d}_start.{self.config.keyframe_format}"
-                keyframe_path = os.path.join(
-                    self.config.get_output_keyframes_dir(),
-                    keyframe_name
+            # Use FFmpeg to extract frame
+            try:
+                success = extract_frame_ffmpeg(
+                    video_path,
+                    scene.start_frame,
+                    fps,
+                    keyframe_path
                 )
                 
-                self._save_frame(frame, keyframe_path)
-                
-                keyframes.append({
-                    'scene_index': idx,
-                    'type': 'start',
-                    'frame': scene.start_frame,
-                    'timestamp': round(scene.start_time, 3),
-                    'file': keyframe_name,
-                    'path': keyframe_path
-                })
+                if success:
+                    # Post-process frame if needed (resize, quality adjustment)
+                    self._post_process_keyframe(keyframe_path)
+                    
+                    keyframes.append({
+                        'scene_index': idx,
+                        'type': 'start',
+                        'frame': scene.start_frame,
+                        'timestamp': round(scene.start_time, 3),
+                        'file': keyframe_name,
+                        'path': keyframe_path
+                    })
+            except Exception as e:
+                log_message(self.config, f"Warning: Could not extract keyframe {idx}: {e}")
         
-        cap.release()
         return keyframes
     
-    def _resize_frame(self, frame: 'cv2.Mat') -> 'cv2.Mat':
+    def _post_process_keyframe(self, keyframe_path: str) -> None:
         """
-        Resize frame to maximum height if needed.
+        Post-process extracted keyframe (resize, quality adjustment).
         
         Args:
-            frame: Input frame
+            keyframe_path: Path to extracted keyframe
+        """
+        if not os.path.exists(keyframe_path):
+            return
+        
+        try:
+            # Open with Pillow
+            img = Image.open(keyframe_path)
             
-        Returns:
-            Resized frame
-        """
-        height = frame.shape[0]
+            # Resize if needed
+            height = img.height
+            if height > self.config.max_frame_height:
+                scale = self.config.max_frame_height / height
+                new_width = int(img.width * scale)
+                img = img.resize((new_width, self.config.max_frame_height), Image.Resampling.LANCZOS)
+            
+            # Re-save with quality settings if JPEG
+            if self.config.keyframe_format.lower() in ['jpg', 'jpeg']:
+                img.save(
+                    keyframe_path,
+                    'JPEG',
+                    quality=self.config.keyframe_quality,
+                    optimize=True
+                )
+            else:
+                img.save(keyframe_path)
         
-        if height > self.config.max_frame_height:
-            scale = self.config.max_frame_height / height
-            width = int(frame.shape[1] * scale)
-            frame = cv2.resize(
-                frame,
-                (width, self.config.max_frame_height),
-                interpolation=cv2.INTER_AREA
-            )
-        
-        return frame
-    
-    def _save_frame(self, frame: 'cv2.Mat', output_path: str) -> None:
-        """
-        Save frame to file.
-        
-        Args:
-            frame: Frame to save
-            output_path: Output file path
-        """
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        
-        if self.config.keyframe_format.lower() == 'jpg':
-            cv2.imwrite(
-                output_path,
-                frame,
-                [cv2.IMWRITE_JPEG_QUALITY, self.config.keyframe_quality]
-            )
-        else:
-            cv2.imwrite(output_path, frame)
+        except Exception as e:
+            log_message(self.config, f"Warning: Could not post-process keyframe: {e}")
     
     def _scene_to_dict(self, scene: Scene) -> Dict[str, Any]:
         """Convert Scene object to dictionary."""

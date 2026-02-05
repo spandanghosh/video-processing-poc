@@ -24,7 +24,8 @@ def main():
     config = Config(
         scene_threshold=27.0,      # Sensitivity (lower = more scenes)
         min_scene_length=0.5,       # Minimum scene duration in seconds
-        frame_skip=2,               # Process every 2nd frame for speed
+        frame_skip=4,               # Process every 4th frame (faster processing)
+        max_frame_height=360,       # Process at 360p resolution (faster)
         extract_keyframes=True,     # Save keyframe images
         verbose=True                # Show detailed logging
     )
@@ -36,14 +37,14 @@ def main():
     processor = VideoProcessor(config)
     
     # Example: Process a video file
-    # Uncomment the following lines when you have a test video
+    # Place your video in the 'data/' directory and update the path below
     
-    video_path = "D:\\VIdeo processing poc\\data\\Killing_Time_-_1_Minute_Short_Film_Shot_on_iPhone_720p.mp4"
+    video_path = "data/Imagine_for_1_Minute_720p.mp4"
     
     # Check if sample video exists
     import os
     if not os.path.exists(video_path):
-        print(f"\n⚠️  Sample video not found at '{video_path}'")
+        print(f"\n[!] Sample video not found at '{video_path}'")
         print("\nTo use this example:")
         print(f"1. Place a video file in: {video_path}")
         print("2. Run this script again")
@@ -58,7 +59,7 @@ def main():
         print(f"  Scene at {scene['start_time']:.2f}s - {scene['end_time']:.2f}s")
         """)
     else:
-        print(f"\n✓ Processing video: {video_path}\n")
+        print(f"\n[+] Processing video: {video_path}\n")
         
         # Get video information
         try:
@@ -78,7 +79,7 @@ def main():
             results = processor.process_video(video_path)
             
             # Display results
-            print(f"\n✓ Successfully processed video!")
+            print(f"\n[OK] Successfully processed video!")
             print(f"\nResults:")
             print(f"  Total Scenes Detected: {results['total_scenes']}")
             print(f"  Keyframes Extracted: {len(results['keyframes'])}")
@@ -91,11 +92,11 @@ def main():
                 print(f"    Duration: {scene['duration']:.2f}s")
                 print(f"    Confidence: {scene['confidence']:.1f}%")
             
-            print(f"\n✓ Metadata saved to: output/scenes/")
-            print(f"✓ Keyframes saved to: output/keyframes/")
+            print(f"\n[OK] Metadata saved to: output/scenes/")
+            print(f"[OK] Keyframes saved to: output/keyframes/")
             
         except Exception as e:
-            print(f"✗ Error processing video: {e}")
+            print(f"[ERROR] Error processing video: {e}")
             import traceback
             traceback.print_exc()
     

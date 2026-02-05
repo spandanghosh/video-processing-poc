@@ -1,12 +1,19 @@
 """
 Scene detection module.
 Detects scene boundaries in videos using histogram-based analysis.
+Uses FFmpeg for frame extraction and numpy/scikit-image for histogram processing.
 """
 
-import cv2
 import numpy as np
+import tempfile
+import os
+import subprocess
 from typing import List, Tuple, Optional
 from dataclasses import dataclass
+from pathlib import Path
+from PIL import Image
+
+from src.utils import get_video_info, log_message
 
 
 @dataclass
@@ -42,11 +49,20 @@ class SceneDetector:
     """
     Detects scene boundaries in videos using histogram comparison.
     
+    Uses FFmpeg for frame extraction instead of OpenCV because:
+    - FFmpeg handles codec/container edge cases better
+    - More efficient frame extraction (doesn't load entire video)
+    - Superior support for various video formats and codecs
+    - Better error recovery for corrupted files
+    - More consistent behavior across different video sources
+    
     Algorithm:
-    1. Computes HSV histogram for each frame
-    2. Compares consecutive frames using histogram difference
-    3. Detects significant changes above threshold
-    4. Groups nearby detections into scene boundaries
+    1. Extracts frames using FFmpeg command-line tool
+    2. Converts frames to HSV color space
+    3. Computes histogram for each frame
+    4. Compares consecutive frames using histogram distance
+    5. Detects significant changes above threshold
+    6. Groups nearby detections into scene boundaries
     """
     
     def __init__(self, threshold: float = 27.0, min_scene_length: float = 0.5):
@@ -67,7 +83,7 @@ class SceneDetector:
         frame_skip: int = 2
     ) -> List[Scene]:
         """
-        Detect scenes in a video file.
+        Detect scenes in a video file using FFmpeg frame extraction.
         
         Args:
             video_path: Path to video file
@@ -76,86 +92,148 @@ class SceneDetector:
         Returns:
             List of detected Scene objects
         """
-        cap = cv2.VideoCapture(video_path)
+        # Get video metadata using ffprobe
+        try:
+            video_info = get_video_info(video_path)
+        except Exception as e:
+            raise ValueError(f"Cannot extract video info: {e}")
         
-        if not cap.isOpened():
-            raise ValueError(f"Cannot open video file: {video_path}")
+        fps = video_info['fps']
+        total_frames = video_info['frame_count']
         
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if fps == 0 or total_frames == 0:
+            raise ValueError(f"Invalid video properties: fps={fps}, frames={total_frames}")
         
-        if fps == 0:
-            raise ValueError(f"Cannot determine FPS for video: {video_path}")
+        # Create temporary directory for frame extraction
+        temp_dir = tempfile.mkdtemp(prefix='ffmpeg_frames_')
         
-        frame_count = 0
-        prev_histogram = None
-        scene_boundaries = []
-        last_boundary_frame = 0
-        min_frame_gap = int(self.min_scene_length * fps)
-        
-        while True:
-            ret, frame = cap.read()
+        try:
+            frame_count = 0
+            prev_histogram = None
+            scene_boundaries = []
+            last_boundary_frame = 0
+            min_frame_gap = int(self.min_scene_length * fps)
             
-            if not ret:
-                break
-            
-            # Process only every Nth frame
-            if frame_count % frame_skip != 0:
-                frame_count += 1
-                continue
-            
-            # Compute HSV histogram
-            hsv_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-            histogram = self._compute_histogram(hsv_frame)
-            
-            # Compare with previous frame
-            if prev_histogram is not None:
-                difference = self._histogram_difference(prev_histogram, histogram)
+            # Extract frames using FFmpeg and analyze them
+            for frame_num in range(0, total_frames, frame_skip):
+                timestamp = frame_num / fps if fps > 0 else 0
                 
-                # Check if difference exceeds threshold
-                if difference > self.threshold:
-                    # Enforce minimum scene length
-                    if frame_count - last_boundary_frame >= min_frame_gap:
-                        scene_boundaries.append({
-                            'frame': frame_count,
-                            'time': frame_count / fps,
-                            'difference': difference
-                        })
-                        last_boundary_frame = frame_count
+                # Extract single frame using FFmpeg
+                temp_frame_path = os.path.join(temp_dir, 'temp_frame.jpg')
+                
+                try:
+                    cmd = [
+                        'ffmpeg', '-y', '-loglevel', 'error',
+                        '-ss', f'{timestamp:.3f}',
+                        '-i', video_path,
+                        '-vframes', '1',
+                        '-q:v', '2',
+                        temp_frame_path
+                    ]
+                    
+                    result = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=30
+                    )
+                    
+                    if result.returncode != 0 or not os.path.exists(temp_frame_path):
+                        frame_count += 1
+                        continue
+                    
+                    # Load frame and convert to HSV
+                    frame = Image.open(temp_frame_path)
+                    frame_array = np.array(frame)
+                    
+                    # Convert RGB (PIL) to HSV using skimage
+                    from skimage.color import rgb2hsv
+                    
+                    if frame_array.ndim == 2:
+                        # Grayscale - skip
+                        frame_count += 1
+                        continue
+                    
+                    hsv_frame = rgb2hsv(frame_array)
+                    
+                    # Compute histogram
+                    histogram = self._compute_histogram(hsv_frame)
+                    
+                    # Compare with previous frame
+                    if prev_histogram is not None:
+                        difference = self._histogram_difference(prev_histogram, histogram)
+                        
+                        # Check if difference exceeds threshold
+                        if difference > self.threshold:
+                            # Enforce minimum scene length
+                            if frame_num - last_boundary_frame >= min_frame_gap:
+                                scene_boundaries.append({
+                                    'frame': frame_num,
+                                    'time': timestamp,
+                                    'difference': difference
+                                })
+                                last_boundary_frame = frame_num
+                    
+                    prev_histogram = histogram
+                    
+                    # Clean up temp frame
+                    if os.path.exists(temp_frame_path):
+                        os.remove(temp_frame_path)
+                    
+                except subprocess.TimeoutExpired:
+                    pass
+                except Exception:
+                    pass
+                finally:
+                    frame_count += 1
             
-            prev_histogram = histogram
-            frame_count += 1
-        
-        cap.release()
-        
-        # Convert boundaries to Scene objects
-        scenes = self._boundaries_to_scenes(
-            scene_boundaries, 
-            total_frames, 
-            fps
-        )
-        
-        return scenes
+            # Convert boundaries to Scene objects
+            scenes = self._boundaries_to_scenes(
+                scene_boundaries, 
+                total_frames, 
+                fps
+            )
+            
+            return scenes
+            
+        finally:
+            # Clean up temporary directory
+            try:
+                import shutil
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            except Exception:
+                pass
     
     def _compute_histogram(self, hsv_frame: np.ndarray) -> np.ndarray:
         """
         Compute HSV histogram for a frame.
         
+        Processes all 3 HSV channels independently for robust color-based
+        scene change detection.
+        
         Args:
-            hsv_frame: Frame in HSV color space
+            hsv_frame: Frame in HSV color space (numpy array)
             
         Returns:
-            Normalized histogram array
+            Normalized histogram array (concatenated H, S, V channels)
         """
-        # Compute histogram for each channel
-        hist_h = cv2.calcHist([hsv_frame], [0], None, [50], [0, 180])
-        hist_s = cv2.calcHist([hsv_frame], [1], None, [50], [0, 256])
-        hist_v = cv2.calcHist([hsv_frame], [2], None, [50], [0, 256])
+        # Ensure valid shape
+        if hsv_frame.ndim != 3 or hsv_frame.shape[2] < 3:
+            return np.zeros(150)
         
-        # Normalize and concatenate
-        hist_h = cv2.normalize(hist_h, hist_h).flatten()
-        hist_s = cv2.normalize(hist_s, hist_s).flatten()
-        hist_v = cv2.normalize(hist_v, hist_v).flatten()
+        # Compute histogram for each channel
+        # H: 0-180 (reduced from 0-360 in standard HSV), bins=50
+        # S: 0-1.0 in scikit-image, bins=50
+        # V: 0-1.0 in scikit-image, bins=50
+        
+        hist_h = np.histogram(hsv_frame[:, :, 0] * 180, bins=50, range=(0, 180))[0]
+        hist_s = np.histogram(hsv_frame[:, :, 1], bins=50, range=(0, 1))[0]
+        hist_v = np.histogram(hsv_frame[:, :, 2], bins=50, range=(0, 1))[0]
+        
+        # Normalize each histogram
+        hist_h = hist_h / (hist_h.sum() + 1e-6)
+        hist_s = hist_s / (hist_s.sum() + 1e-6)
+        hist_v = hist_v / (hist_v.sum() + 1e-6)
         
         return np.concatenate([hist_h, hist_s, hist_v])
     
@@ -167,19 +245,22 @@ class SceneDetector:
         """
         Compute difference between two histograms using Bhattacharyya distance.
         
+        Bhattacharyya distance is robust to histogram bin variations and
+        provides intuitive 0-100 scale for sensitivity thresholding.
+        
         Args:
             hist1: First histogram
             hist2: Second histogram
             
         Returns:
-            Distance value (0 = identical, higher = more different)
+            Distance value scaled to 0-100 (0 = identical, higher = more different)
         """
-        # Bhattacharyya distance
-        distance = cv2.compareHist(
-            hist1.reshape(-1, 1),
-            hist2.reshape(-1, 1),
-            cv2.HISTCMP_BHATTACHARYYA
-        )
+        # Bhattacharyya distance: sum of sqrt(hist1[i] * hist2[i])
+        # Then distance = sqrt(1 - bhattacharyya_coefficient)
+        
+        bc = np.sum(np.sqrt(hist1 * hist2))
+        distance = np.sqrt(max(0, 1 - bc))
+        
         return float(distance) * 100  # Scale to 0-100
     
     def _boundaries_to_scenes(
@@ -192,7 +273,7 @@ class SceneDetector:
         Convert detected boundaries to Scene objects.
         
         Args:
-            boundaries: List of detected boundaries
+            boundaries: List of detected boundaries with 'frame', 'time', 'difference' keys
             total_frames: Total frames in video
             fps: Frames per second
             
@@ -205,8 +286,8 @@ class SceneDetector:
                 start_frame=0,
                 end_frame=total_frames,
                 start_time=0.0,
-                end_time=total_frames / fps,
-                duration=total_frames / fps,
+                end_time=total_frames / fps if fps > 0 else 0,
+                duration=total_frames / fps if fps > 0 else 0,
                 confidence=100.0
             )]
         
@@ -215,13 +296,13 @@ class SceneDetector:
         
         for boundary in boundaries:
             end_frame = boundary['frame']
-            duration = (end_frame - start_frame) / fps
+            duration = (end_frame - start_frame) / fps if fps > 0 else 0
             
             scenes.append(Scene(
                 start_frame=start_frame,
                 end_frame=end_frame,
-                start_time=start_frame / fps,
-                end_time=end_frame / fps,
+                start_time=start_frame / fps if fps > 0 else 0,
+                end_time=end_frame / fps if fps > 0 else 0,
                 duration=duration,
                 confidence=min(100.0, boundary['difference'])
             ))
@@ -229,12 +310,12 @@ class SceneDetector:
             start_frame = end_frame
         
         # Add final scene
-        duration = (total_frames - start_frame) / fps
+        duration = (total_frames - start_frame) / fps if fps > 0 else 0
         scenes.append(Scene(
             start_frame=start_frame,
             end_frame=total_frames,
-            start_time=start_frame / fps,
-            end_time=total_frames / fps,
+            start_time=start_frame / fps if fps > 0 else 0,
+            end_time=total_frames / fps if fps > 0 else 0,
             duration=duration,
             confidence=100.0
         ))
